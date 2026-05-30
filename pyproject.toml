@@ -21,11 +21,6 @@ dev = ["pytest>=8.0"]
 [project.scripts]
 pixel-art-rebuilder = "pixel_art_rebuilder.__main__:main"
 
-[project.urls]
-Homepage = "https://github.com/Estrella6066773/pixel-art-rebuilder"
-Repository = "https://github.com/Estrella6066773/pixel-art-rebuilder"
-Issues = "https://github.com/Estrella6066773/pixel-art-rebuilder/issues"
-
 [tool.setuptools.packages.find]
 where = ["src"]
 

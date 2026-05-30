@@ -20,10 +20,11 @@
 ## 安装
 
 ```bash
-git clone https://github.com/Estrella6066773/pixel-art-rebuilder.git
 cd pixel-art-rebuilder
 pip install -e ".[dev]"
 ```
+
+（若从 Git 克隆，先进入克隆后的项目目录。）
 
 ## 运行
 
