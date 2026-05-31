@@ -90,30 +90,28 @@ class AsepriteWriter:
         palette: list[RGB],
         indices: list[int],
     ) -> bytes:
-        chunks: list[bytes] = []
-        chunks.append(self._palette_chunk_new(palette))
-        chunks.append(self._palette_chunk_old(palette))
-        chunks.append(self._layer_chunk(layer_name))
-        chunks.append(self._cel_chunk(width, height, indices))
+        chunks: list[bytes] = [
+            self._color_profile_chunk(),
+            self._palette_chunk_old(palette),
+            self._layer_chunk(layer_name),
+            self._cel_chunk(width, height, indices),
+        ]
 
         chunks_data = b"".join(chunks)
+        chunk_count = len(chunks)
         frame_header = bytearray(16)
         frame_size = 16 + len(chunks_data)
         struct.pack_into("<I", frame_header, 0, frame_size)
         struct.pack_into("<H", frame_header, 4, 0xF1FA)
-        struct.pack_into("<H", frame_header, 6, 0xFFFF)
+        struct.pack_into("<H", frame_header, 6, chunk_count)
         struct.pack_into("<H", frame_header, 8, 100)
-        struct.pack_into("<I", frame_header, 12, len(chunks))
+        struct.pack_into("<I", frame_header, 12, chunk_count)
         return bytes(frame_header) + chunks_data
 
-    def _palette_chunk_new(self, palette: list[RGB]) -> bytes:
-        n = len(palette)
-        data = bytearray()
-        data += struct.pack("<III", n, 0, n - 1)
-        data += b"\x00" * 8
-        for color in palette:
-            data += struct.pack("<HBBBB", 0, color.r, color.g, color.b, 255)
-        return _make_chunk(0x2019, bytes(data))
+    def _color_profile_chunk(self) -> bytes:
+        # sRGB，与 Aseprite 默认导出一致，兼容旧版读取
+        data = struct.pack("<HH", 1, 0) + (b"\x00" * 8)
+        return _make_chunk(0x2007, data)
 
     def _palette_chunk_old(self, palette: list[RGB]) -> bytes:
         data = bytearray()

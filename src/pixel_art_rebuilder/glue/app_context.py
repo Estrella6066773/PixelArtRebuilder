@@ -17,7 +17,7 @@ from pixel_art_rebuilder.modules.workspace.store import WorkspaceStore
 def create_app_facade() -> AppFacade:
     capture = ScreenCapture()
     palette = PaletteStore()
-    workspace = WorkspaceStore.bootstrap_default()
+    workspace = WorkspaceStore.open_singleton()
     pick = PickWorkflow(
         capture=capture,
         restorer=SolidColorRestorer(),

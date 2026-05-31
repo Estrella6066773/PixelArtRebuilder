@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +11,8 @@ from pixel_art_rebuilder.interfaces.algorithm import (
     GridDetectMode,
     RestoreSettings,
 )
-from pixel_art_rebuilder.interfaces.types import RGB
+from pixel_art_rebuilder.interfaces.types import RGB, SourceInput
+from pixel_art_rebuilder.modules.workspace.paths import CURRENT_IMAGE_NAME, WorkspaceData
 from pixel_art_rebuilder.modules.workspace.store import WorkspaceStore
 
 
@@ -27,9 +27,12 @@ def test_restore_settings_roundtrip():
     assert restored.color_match == settings.color_match
 
 
-def test_workspace_save_and_load(tmp_path: Path):
-    root = tmp_path / "ws"
-    store = WorkspaceStore(root)
+def test_workspace_save_and_load(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(
+        "pixel_art_rebuilder.modules.workspace.store.workspace_dir",
+        lambda: tmp_path,
+    )
+    store = WorkspaceStore()
     store.update_state(
         settings=RestoreSettings(block_aggregate=BlockAggregateMode.MEDIAN),
         block_size=12,
@@ -37,41 +40,53 @@ def test_workspace_save_and_load(tmp_path: Path):
     )
     store.save()
 
-    reloaded = WorkspaceStore(root)
+    reloaded = WorkspaceStore()
     reloaded.load()
     assert reloaded.data.block_size == 12
     assert len(reloaded.palette_colors()) == 2
     assert reloaded.restore_settings().block_aggregate == BlockAggregateMode.MEDIAN
 
 
-def test_workspace_import_image(tmp_path: Path, monkeypatch):
-    root = tmp_path / "ws"
-    store = WorkspaceStore(root)
-    store.ensure_layout()
+def test_workspace_single_current_image(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(
+        "pixel_art_rebuilder.modules.workspace.store.workspace_dir",
+        lambda: tmp_path,
+    )
+    store = WorkspaceStore()
 
-    src_file = tmp_path / "sample.png"
-    arr = np.zeros((4, 4, 3), dtype=np.uint8)
-    arr[:, :] = (255, 0, 0)
-    Image.fromarray(arr, mode="RGB").save(src_file)
+    src_a = tmp_path / "a.png"
+    src_b = tmp_path / "b.png"
+    Image.fromarray(np.full((2, 2, 3), 255, dtype=np.uint8), mode="RGB").save(src_a)
+    Image.fromarray(np.zeros((2, 2, 3), dtype=np.uint8), mode="RGB").save(src_b)
 
     from pixel_art_rebuilder.modules.capture.screen import ImageLoader
 
     loader = ImageLoader()
-    from pixel_art_rebuilder.interfaces.types import SourceInput
+    store.set_source_image(SourceInput(image=loader.load(src_a), path=src_a))
+    store.set_source_image(SourceInput(image=loader.load(src_b), path=src_b))
 
-    source = SourceInput(image=loader.load(src_file), path=src_file)
-    entry = store.import_source(source)
-    store.save()
+    assert store.current_image_path() == store.images_dir() / CURRENT_IMAGE_NAME
+    assert store.data.image_filename == CURRENT_IMAGE_NAME
+    assert len(list(store.images_dir().glob("*"))) == 1
 
-    assert entry.id.startswith("img_")
-    assert (store.images_dir() / entry.filename).is_file()
-    assert store.active_image_path() is not None
 
-    app_cfg = tmp_path / "app.json"
-    monkeypatch.setattr(
-        "pixel_art_rebuilder.modules.workspace.store.app_config_path",
-        lambda: app_cfg,
+def test_workspace_v1_migration():
+    data = WorkspaceData.from_dict(
+        {
+            "version": 1,
+            "settings": {},
+            "block_size": 8,
+            "palette": [],
+            "images": [
+                {
+                    "id": "img_001",
+                    "filename": "img_001_test.png",
+                    "label": "test",
+                    "original_path": "C:/x.png",
+                }
+            ],
+            "active_image_id": "img_001",
+        }
     )
-    store._write_app_config()
-    data = json.loads(app_cfg.read_text(encoding="utf-8"))
-    assert Path(data["workspace_path"]) == root.resolve()
+    assert data.image_filename == "img_001_test.png"
+    assert data.image_label == "test"

@@ -23,6 +23,7 @@ from pixel_art_rebuilder.ui.algorithm_panel import AlgorithmPanel
 from pixel_art_rebuilder.ui.image_panel import ImagePanel
 from pixel_art_rebuilder.ui.palette_panel import PalettePanel
 from pixel_art_rebuilder.ui.picker_overlay import PickerOverlay
+from pixel_art_rebuilder.ui.restore_runner import RestoreBackgroundRunner, RestoreParams
 from pixel_art_rebuilder.ui.screen_match import resolve_pick_target, screen_for_grab
 
 
@@ -34,10 +35,11 @@ class MainWindow(QMainWindow):
         self._alt_down = False
         self._source: SourceInput | None = None
         self._restore_result: RestoreResult | None = None
-        self._restore_timer = QTimer(self)
-        self._restore_timer.setSingleShot(True)
-        self._restore_timer.setInterval(120)
-        self._restore_timer.timeout.connect(self._auto_restore)
+        self._restore_runner = RestoreBackgroundRunner(facade.restore, self)
+        self._restore_runner.result_ready.connect(self._on_restore_result_ready)
+        self._restore_runner.restore_failed.connect(self._on_restore_failed)
+        self._restore_runner.restore_started.connect(self._on_restore_started)
+        self._restore_fail_dialog = False
         self._workspace_timer = QTimer(self)
         self._workspace_timer.setSingleShot(True)
         self._workspace_timer.setInterval(800)
@@ -58,15 +60,9 @@ class MainWindow(QMainWindow):
         self._btn_restore.setStyleSheet("font-weight: bold;")
         self._btn_export = QPushButton("导出…")
         self._btn_export.setEnabled(False)
-        self._btn_ws_new = QPushButton("新建工作区")
-        self._btn_ws_open = QPushButton("打开工作区")
-        self._btn_ws_save = QPushButton("另存工作区")
         toolbar.addWidget(self._btn_open)
         toolbar.addWidget(self._btn_restore)
         toolbar.addWidget(self._btn_export)
-        toolbar.addWidget(self._btn_ws_new)
-        toolbar.addWidget(self._btn_ws_open)
-        toolbar.addWidget(self._btn_ws_save)
         toolbar.addStretch()
 
         right.addLayout(toolbar)
@@ -91,10 +87,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._persist_workspace()
+        self._restore_runner.shutdown()
         super().closeEvent(event)
-
-    def _update_window_title(self) -> None:
-        self.setWindowTitle(f"Pixel Art Rebuilder — {self._workspace.name}")
 
     def _wire_events(self) -> None:
         p = self._palette_panel
@@ -105,9 +99,6 @@ class MainWindow(QMainWindow):
         self._btn_open.clicked.connect(self._on_open_image)
         self._btn_restore.clicked.connect(self._on_restore)
         self._btn_export.clicked.connect(self._on_export)
-        self._btn_ws_new.clicked.connect(self._on_new_workspace)
-        self._btn_ws_open.clicked.connect(self._on_open_workspace)
-        self._btn_ws_save.clicked.connect(self._on_save_workspace_as)
         self._image_panel.source_dropped.connect(self._load_source_input)
         self._palette_panel.changed.connect(self._schedule_restore)
         self._palette_panel.changed.connect(self._schedule_workspace_save)
@@ -255,7 +246,7 @@ class MainWindow(QMainWindow):
     def _load_source_input(self, source: SourceInput, *, persist: bool = True) -> None:
         if persist:
             try:
-                self._workspace.import_source(source)
+                self._workspace.set_source_image(source)
             except Exception as exc:
                 QMessageBox.warning(self, "工作区", f"图片未能写入工作区: {exc}")
         self._source = source
@@ -272,11 +263,10 @@ class MainWindow(QMainWindow):
             self._workspace.restore_settings(),
             block_size=self._workspace.data.block_size,
         )
-        self._update_window_title()
 
-        source_path = self._workspace.active_image_path()
-        if source_path is not None:
-            self._load_source_input(self._facade.load_source(source_path), persist=False)
+        image_path = self._workspace.current_image_path()
+        if image_path is not None:
+            self._load_source_input(self._facade.load_source(image_path), persist=False)
         else:
             self._clear_restore_preview()
 
@@ -291,7 +281,6 @@ class MainWindow(QMainWindow):
         try:
             self._collect_workspace_state()
             self._workspace.save()
-            self._update_window_title()
         except Exception as exc:
             self.statusBar().showMessage(f"工作区保存失败: {exc}")
 
@@ -299,46 +288,34 @@ class MainWindow(QMainWindow):
         self._workspace_timer.start()
 
     def _schedule_restore(self) -> None:
-        self._restore_timer.start()
-
-    def _update_auto_block_label(self, detected: int | None) -> None:
-        self._algorithm_panel.update_auto_block_label(detected)
-
-    def _clear_restore_preview(self, message: str = "") -> None:
-        self._restore_result = None
-        self._btn_export.setEnabled(False)
-        self._image_panel.set_result_image(None)
-        self._update_auto_block_label(None)
-        if message:
-            self.statusBar().showMessage(message)
-
-    def _auto_restore(self) -> None:
-        self._apply_restore(show_dialog=False)
-
-    def _apply_restore(self, *, show_dialog: bool) -> None:
         if self._source is None:
             self._clear_restore_preview()
             return
-
         if not self._facade.palette.list():
             self._clear_restore_preview("请先添加色卡后再预览复原结果")
             return
+        params = self._build_restore_params()
+        assert params is not None
+        self._restore_runner.schedule(params)
 
+    def _build_restore_params(self) -> RestoreParams | None:
+        if self._source is None:
+            return None
+        if not self._facade.palette.list():
+            return None
+        return RestoreParams.snapshot(
+            self._source,
+            self._facade.palette.list(),
+            self._algorithm_panel.block_size_override(),
+            self._algorithm_panel.settings(),
+        )
+
+    def _on_restore_started(self, _request_id: int) -> None:
+        self.statusBar().showMessage("复原处理中…")
+
+    def _on_restore_result_ready(self, _request_id: int, result: RestoreResult) -> None:
+        self._restore_fail_dialog = False
         block_override = self._algorithm_panel.block_size_override()
-
-        try:
-            result = self._facade.restore.restore(
-                self._source,
-                self._facade.palette.list(),
-                block_size_override=block_override,
-                settings=self._algorithm_panel.settings(),
-            )
-        except Exception as exc:
-            self._clear_restore_preview(f"复原预览失败: {exc}")
-            if show_dialog:
-                QMessageBox.critical(self, "复原失败", str(exc))
-            return
-
         self._restore_result = result
         self._btn_export.setEnabled(True)
         if block_override is None:
@@ -357,6 +334,24 @@ class MainWindow(QMainWindow):
             f"输出 {result.output_size[0]}×{result.output_size[1]} px  |  "
             f"像素化: {cfg.label_block_aggregate()}  |  颜色: {cfg.label_color_match()}"
         )
+
+    def _on_restore_failed(self, _request_id: int, message: str) -> None:
+        self._clear_restore_preview(f"复原预览失败: {message}")
+        if self._restore_fail_dialog:
+            QMessageBox.critical(self, "复原失败", message)
+        self._restore_fail_dialog = False
+
+    def _update_auto_block_label(self, detected: int | None) -> None:
+        self._algorithm_panel.update_auto_block_label(detected)
+
+    def _clear_restore_preview(self, message: str = "") -> None:
+        self._restore_runner.cancel_schedule()
+        self._restore_result = None
+        self._btn_export.setEnabled(False)
+        self._image_panel.set_result_image(None)
+        self._update_auto_block_label(None)
+        if message:
+            self.statusBar().showMessage(message)
 
     def _load_source_image(self, path: str | Path) -> None:
         try:
@@ -382,7 +377,10 @@ class MainWindow(QMainWindow):
         if not self._facade.palette.list():
             QMessageBox.warning(self, "提示", "请先添加色卡")
             return
-        self._apply_restore(show_dialog=True)
+        params = self._build_restore_params()
+        assert params is not None
+        self._restore_fail_dialog = True
+        self._restore_runner.run_immediately(params)
 
     def _on_export(self) -> None:
         if self._restore_result is None:
@@ -423,61 +421,3 @@ class MainWindow(QMainWindow):
             f"已导出 {saved}  |  {self._restore_result.output_size[0]}×"
             f"{self._restore_result.output_size[1]} px"
         )
-
-    def _on_new_workspace(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "选择新建工作区的文件夹（可新建空文件夹）")
-        if not path:
-            return
-        root = Path(path)
-        if root.exists() and any(root.iterdir()) and not (root / "workspace.json").is_file():
-            if (
-                QMessageBox.question(self, "确认", "所选文件夹非空，仍要作为新工作区？")
-                != QMessageBox.StandardButton.Yes
-            ):
-                return
-        try:
-            self._persist_workspace()
-            self._workspace.open_at(root)
-            self._source = None
-            self._restore_result = None
-            self._restore_from_workspace()
-            self.statusBar().showMessage(f"已切换到工作区: {root}")
-        except Exception as exc:
-            QMessageBox.critical(self, "新建工作区失败", str(exc))
-
-    def _on_open_workspace(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "打开工作区文件夹")
-        if not path:
-            return
-        try:
-            self._persist_workspace()
-            self._workspace.open_at(Path(path))
-            self._source = None
-            self._restore_result = None
-            self._restore_from_workspace()
-            self.statusBar().showMessage(f"已打开工作区: {path}")
-        except Exception as exc:
-            QMessageBox.critical(self, "打开工作区失败", str(exc))
-
-    def _on_save_workspace_as(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "另存工作区到文件夹")
-        if not path:
-            return
-        dest = Path(path)
-        if dest.resolve() == self._workspace.root.resolve():
-            self._persist_workspace()
-            self.statusBar().showMessage("工作区已保存")
-            return
-        if dest.exists() and any(dest.iterdir()):
-            if (
-                QMessageBox.question(self, "确认", "目标文件夹非空，是否覆盖？")
-                != QMessageBox.StandardButton.Yes
-            ):
-                return
-        try:
-            self._collect_workspace_state()
-            self._workspace.clone_to(dest)
-            self._update_window_title()
-            self.statusBar().showMessage(f"工作区已另存到: {dest}")
-        except Exception as exc:
-            QMessageBox.critical(self, "另存工作区失败", str(exc))
